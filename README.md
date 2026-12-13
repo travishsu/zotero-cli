@@ -34,6 +34,40 @@ If you want to use a markup format other than pandoc's `markdown`, edit
 the configuration file under `~/.config/zotcli/config.ini` and set the
 `note_format` field to your desired value (as seen in `pandoc --help`).
 
+### Local backend
+
+`zotcli` can read your library straight from the Zotero data directory
+(`~/Zotero` by default) instead of going through the Web API. Choose
+"Read the local Zotero database" during `zotcli configure`, or set it in
+`config.ini`:
+
+```ini
+[zotcli]
+backend = local
+data_dir = ~/Zotero
+# Only needed if Zotero's "Linked Attachment Base Directory" can't be
+# detected from your Zotero profile:
+# base_attachment_dir = ~/Documents/Papers
+```
+
+Searching, reading attachments (stored and linked files) and exporting notes
+then work fully offline, even while Zotero is running. The live
+`zotero.sqlite` is never opened directly: zotcli works on a private
+snapshot that is refreshed whenever the database changes.
+
+Adding and editing notes still goes through the Web API, so these commands
+require an API key (`api_key`/`library_id`). Zotero picks the changes up on its
+next sync.
+
+List the PDF annotations (highlights, comments, ...) of an item:
+```
+$ zotcli annotations "deep learning"
+$ zotcli annotations F5R83K6P --format markdown -o highlights.md
+$ zotcli annotations F5R83K6P --color yellow --format json
+```
+
+### Web API backend
+
 First, perform the initial configuration to generate an API key for the
 application:
 ```

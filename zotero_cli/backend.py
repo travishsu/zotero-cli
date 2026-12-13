@@ -30,7 +30,7 @@ from pathlib import Path
 from pyzotero.zotero import Zotero
 from rauth import OAuth1Service
 
-from zotero_cli.common import APP_NAME, Item, load_config
+from zotero_cli.common import APP_NAME, Annotation, Item, load_config
 from zotero_cli.index import SearchIndex
 
 from io import open
@@ -162,6 +162,10 @@ class ZoteroBackend(object):
             num_updated = self.synchronize()
             click.echo("Updated {} items".format(num_updated))
 
+    def check_writable(self):
+        """ Raise if this backend cannot create or update notes. """
+        pass
+
     def synchronize(self):
         """ Update the local index to the latest library version. """
         new_items = tuple(self.items(since=self._index.library_version))
@@ -199,13 +203,8 @@ class ZoteroBackend(object):
         if limit:
             query_args['limit'] = limit
         query_fn = self._zot.items if recursive else self._zot.top
-        # NOTE: Normally we'd use the makeiter method of Zotero, but it seems
-        #       to be broken at the moment, thus we call .follow ourselves
-        items = query_fn(**query_args)
-        last_url = self._zot.links.get('last')
-        if last_url:
-            while self._zot.links['self'] != last_url:
-                items.extend(self._zot.follow())
+        # Follow the 'next' links until all pages have been fetched
+        items = self._zot.everything(query_fn(**query_args))
         for it in items:
             matches = CITEKEY_PAT.finditer(it['data'].get('extra', ''))
             citekey = next((m.group(1) for m in matches), None)
@@ -248,6 +247,36 @@ class ZoteroBackend(object):
                 att['data']['path'] = fpath
         return attachments
 
+    def annotations(self, item_id):
+        """ Get all annotations on the attachments of an item.
+
+        :param item_id:     ID/key of the item (or of a standalone attachment)
+        :returns:           List of :py:class:`zotero_cli.common.Annotation`,
+                            in reading order
+        """
+        parents = [(att['key'], att['data'].get('title'))
+                   for att in self._zot.children(item_id,
+                                                 itemType="attachment")]
+        if not parents:
+            parents = [(item_id, None)]
+        annotations = []
+        for att_key, att_title in parents:
+            children = self._zot.everything(
+                self._zot.children(att_key, itemType="annotation"))
+            for ann in children:
+                data = ann['data']
+                annotations.append(Annotation(
+                    key=data['key'],
+                    type=data.get('annotationType'),
+                    page=data.get('annotationPageLabel'),
+                    text=data.get('annotationText') or None,
+                    comment=data.get('annotationComment') or None,
+                    color=data.get('annotationColor'),
+                    attachment=att_title,
+                    sort_index=data.get('annotationSortIndex', '')))
+        return sorted(annotations, key=lambda a: (a.attachment or '',
+                                                  a.sort_index))
+
     def get_attachment_path(self, attachment):
         if not attachment['data']['linkMode'].startswith("imported"):
             raise ValueError(
@@ -259,7 +288,7 @@ class ZoteroBackend(object):
         if out_path.exists():
             return out_path
         if storage_method == 'zotero':
-            self._zot.dump(attachment['key'], path=unicode(TEMP_DIR))
+            self._zot.dump(attachment['key'], path=str(TEMP_DIR))
             return out_path
         elif storage_method == 'webdav':
             user = self.config['zotcli.webdav_user']
@@ -304,7 +333,7 @@ class ZoteroBackend(object):
             note_format = data['format'] if data else self.note_format
             data = {
                 'format': note_format,
-                'text': pypandoc.convert(
+                'text': pypandoc.convert_text(
                     note_html, note_format, format='html'),
                 'version': note_version}
         return data
@@ -318,7 +347,7 @@ class ZoteroBackend(object):
         """
         extra_data = DATA_TMPL.format(
             data=encode_blob(note_data).decode('utf8'))
-        html = pypandoc.convert(note_data['text'], 'html',
+        html = pypandoc.convert_text(note_data['text'], 'html',
                                 format=note_data['format'])
         return html + extra_data
 

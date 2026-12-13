@@ -1,7 +1,7 @@
 import os
 import sqlite3
 import time
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 
 from zotero_cli.common import Item
 
@@ -66,12 +66,22 @@ class SearchIndex(object):
 
         :param index_path:  Path to the index file
         """
-        init_db = not os.path.exists(index_path)
         self.db_path = index_path
+        if os.path.exists(index_path) and not self._schema_is_current():
+            # The index is only a cache, so an outdated one is rebuilt from
+            # scratch (the library version is reset, forcing a full sync).
+            os.remove(index_path)
+        init_db = not os.path.exists(index_path)
         if init_db:
             with sqlite3.connect(self.db_path) as conn:
                 cursor = conn.cursor()
                 cursor.executescript(SCHEMA)
+
+    def _schema_is_current(self):
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            columns = tuple(row[1] for row in
+                            conn.execute("PRAGMA table_info(items)"))
+        return columns == ('id',) + Item._fields
 
     @property
     @contextmanager
@@ -117,6 +127,17 @@ class SearchIndex(object):
         :type items:    iterable of :py:class:`zotero_cli.common.Item`
         """
         with self._db as cursor:
+            cursor.executemany(INSERT_ITEMS_QUERY, items)
+            cursor.execute(INSERT_META_QUERY, (int(time.time()), version))
+
+    def rebuild(self, items, version):
+        """ Replace the complete index contents with the given items.
+
+        :param items:   Items to index
+        :type items:    iterable of :py:class:`zotero_cli.common.Item`
+        """
+        with self._db as cursor:
+            cursor.execute("DELETE FROM items")
             cursor.executemany(INSERT_ITEMS_QUERY, items)
             cursor.execute(INSERT_META_QUERY, (int(time.time()), version))
 

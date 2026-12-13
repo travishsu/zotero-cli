@@ -14,6 +14,8 @@ import click
 APP_NAME = "zotcli"
 
 Item = namedtuple("Item", ("key", "creator", "title", "abstract", "date", "citekey"))
+Annotation = namedtuple("Annotation", ("key", "type", "page", "text", "comment",
+                                       "color", "attachment", "sort_index"))
 
 
 def _get_config_path():
@@ -50,7 +52,7 @@ def save_config(cfgdata):
     cfg_dir = os.path.dirname(cfg_path)
     if not os.path.exists(cfg_dir):
         os.makedirs(cfg_dir)
-    cfg = configparser.SafeConfigParser()
+    cfg = configparser.RawConfigParser()
     cfg.add_section("zotcli")
     for key, value in cfgdata.items():
         cfg.set("zotcli", key, unicode(value))

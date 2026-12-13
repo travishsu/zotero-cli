@@ -1,5 +1,6 @@
 from __future__ import print_function
 import itertools
+import json
 import logging
 import os
 import re
@@ -10,8 +11,10 @@ import pathlib
 import pypandoc
 import requests
 
-from zotero_cli.common import save_config
+from zotero_cli.common import load_config, save_config
 from zotero_cli.backend import ZoteroBackend
+from zotero_cli.local import (LocalBackend, default_data_dir,
+                              find_base_attachment_dir)
 
 EXTENSION_MAP = {
     'docbook': 'dbk',
@@ -80,11 +83,19 @@ def cli(ctx, verbose, api_key, library_id):
     logging.basicConfig(level=logging.DEBUG if verbose else logging.INFO)
     if ctx.invoked_subcommand != 'configure':
         try:
-            ctx.obj = ZoteroBackend(
+            backend_cls = get_backend_class(load_config())
+            ctx.obj = backend_cls(
                 api_key, library_id, 'user',
                 autosync=(ctx.invoked_subcommand != 'sync'))
         except ValueError as e:
             ctx.fail(e.args[0])
+
+
+def get_backend_class(config):
+    """ Pick the backend class based on the `backend` config option. """
+    if config.get('zotcli.backend', 'web') == 'local':
+        return LocalBackend
+    return ZoteroBackend
 
 
 @cli.command()
@@ -93,92 +104,133 @@ def configure():
     config = {
         'sync_interval': 300
     }
-    generate_key = not click.confirm("Do you already have an API key for "
-                                     "zotero-cli?")
-    if generate_key:
-        (config['api_key'],
-         config['library_id']) = ZoteroBackend.create_api_key()
+    config['backend'] = select(
+        [("local", "Read the local Zotero database (no API needed)"),
+         ("web", "Use the Zotero Web API")],
+        default=0, required=True,
+        prompt="Where should zotero-cli read your library from?")
+    if config['backend'] == 'local':
+        configure_local(config)
     else:
-        config['api_key'] = click.prompt(
-            "Please enter the API key for zotero-cli")
-        config['library_id'] = click.prompt("Please enter your library ID")
-    sync_method = select(
-        [("local", "Local Zotero storage"),
-            ("zotcoud", "Use Zotero file cloud"),
-            ("webdav", "Use WebDAV storage")],
-        default=1, required=True,
-        prompt="How do you want to access files for reading?")
-    if sync_method == "local":
-        storage_dirs = tuple(find_storage_directories())
-        if storage_dirs:
-            options = [(name, "{} ({})".format(click.style(name, fg="cyan"),
-                                               path))
-                       for name, path in storage_dirs]
-            config['storage_dir'] = select(
-                options, required=False,
-                prompt="Please select a storage directory (-1 to enter "
-                       "manually)")
-        if config.get('storage_dir') is None:
-            click.echo(
-                "Could not automatically locate a Zotero storage directory.")
+        generate_key = not click.confirm("Do you already have an API key for "
+                                         "zotero-cli?")
+        if generate_key:
+            (config['api_key'],
+             config['library_id']) = ZoteroBackend.create_api_key()
+        else:
+            config['api_key'] = click.prompt(
+                "Please enter the API key for zotero-cli")
+            config['library_id'] = click.prompt("Please enter your library ID")
+        sync_method = select(
+            [("local", "Local Zotero storage"),
+                ("zotcoud", "Use Zotero file cloud"),
+                ("webdav", "Use WebDAV storage")],
+            default=1, required=True,
+            prompt="How do you want to access files for reading?")
+        if sync_method == "local":
+            storage_dirs = tuple(find_storage_directories())
+            if storage_dirs:
+                options = [(name, "{} ({})".format(click.style(name, fg="cyan"),
+                                                   path))
+                           for name, path in storage_dirs]
+                config['storage_dir'] = select(
+                    options, required=False,
+                    prompt="Please select a storage directory (-1 to enter "
+                           "manually)")
+            if config.get('storage_dir') is None:
+                click.echo(
+                    "Could not automatically locate a Zotero storage directory.")
+                while True:
+                    storage_dir = click.prompt(
+                        "Please enter the path to your Zotero storage directory",
+                        default='')
+                    if not storage_dir:
+                        storage_dir = None
+                        break
+                    elif not os.path.exists(storage_dir):
+                        click.echo("Directory does not exist!")
+                    elif not re.match(r'.*storage/?', storage_dir):
+                        click.echo("Path must point to a `storage` directory!")
+                    else:
+                        config['storage_dir'] = storage_dir
+                        break
+        elif sync_method == "webdav":
             while True:
-                storage_dir = click.prompt(
-                    "Please enter the path to your Zotero storage directory",
-                    default='')
-                if not storage_dir:
-                    storage_dir = None
+                if not config.get('webdav_path'):
+                    config['webdav_path'] = click.prompt(
+                        "Please enter the WebDAV URL (without '/zotero'!)")
+                if not config.get('webdav_user'):
+                    config['webdav_user'] = click.prompt(
+                        "Please enter the WebDAV user name")
+                    config['webdav_pass'] = click.prompt(
+                        "Please enter the WebDAV password")
+                try:
+                    test_resp = requests.options(
+                        config['webdav_path'],
+                        auth=(config['webdav_user'],
+                              config['webdav_pass']))
+                except requests.ConnectionError:
+                    click.echo("Invalid WebDAV URL, could not reach server.")
+                    config['webdav_path'] = None
+                    continue
+                if test_resp.status_code == 200:
                     break
-                elif not os.path.exists(storage_dir):
-                    click.echo("Directory does not exist!")
-                elif not re.match(r'.*storage/?', storage_dir):
-                    click.echo("Path must point to a `storage` directory!")
+                elif test_resp.status_code == 404:
+                    click.echo("Invalid WebDAV path, does not exist.")
+                    config['webdav_path'] = None
+                elif test_resp.status_code == 401:
+                    click.echo("Bad credentials.")
+                    config['webdav_user'] = None
                 else:
-                    config['storage_dir'] = storage_dir
-                    break
-    elif sync_method == "webdav":
-        while True:
-            if not config.get('webdav_path'):
-                config['webdav_path'] = click.prompt(
-                    "Please enter the WebDAV URL (without '/zotero'!)")
-            if not config.get('webdav_user'):
-                config['webdav_user'] = click.prompt(
-                    "Please enter the WebDAV user name")
-                config['webdav_pass'] = click.prompt(
-                    "Please enter the WebDAV password")
-            try:
-                test_resp = requests.options(
-                    config['webdav_path'],
-                    auth=(config['webdav_user'],
-                          config['webdav_pass']))
-            except requests.ConnectionError:
-                click.echo("Invalid WebDAV URL, could not reach server.")
-                config['webdav_path'] = None
-                continue
-            if test_resp.status_code == 200:
-                break
-            elif test_resp.status_code == 404:
-                click.echo("Invalid WebDAV path, does not exist.")
-                config['webdav_path'] = None
-            elif test_resp.status_code == 401:
-                click.echo("Bad credentials.")
-                config['webdav_user'] = None
-            else:
-                click.echo("Unknown error, please check your settings.")
-                click.echo("Server response code was: {}"
-                           .format(test_resp.status_code))
-                config['webdav_path'] = None
-                config['webdav_user'] = None
-    config['sync_method'] = sync_method
+                    click.echo("Unknown error, please check your settings.")
+                    click.echo("Server response code was: {}"
+                               .format(test_resp.status_code))
+                    config['webdav_path'] = None
+                    config['webdav_user'] = None
+        config['sync_method'] = sync_method
 
     markup_formats = pypandoc.get_pandoc_formats()[0]
     config['note_format'] = select(zip(markup_formats, markup_formats),
                                    default=markup_formats.index('markdown'),
                                    prompt="Select markup format for notes")
     save_config(config)
-    zot = ZoteroBackend(config['api_key'], config['library_id'], 'user')
+    zot = get_backend_class({'zotcli.backend': config['backend']})(
+        config.get('api_key'), config.get('library_id'), 'user')
     click.echo("Initializing local index...")
     num_synced = zot.synchronize()
     click.echo("Synchronized {} items.".format(num_synced))
+
+
+def configure_local(config):
+    """ Interactive setup for the local database backend. """
+    while True:
+        data_dir = click.prompt("Path to your Zotero data directory",
+                                default=default_data_dir())
+        data_dir = os.path.expanduser(data_dir)
+        if os.path.exists(os.path.join(data_dir, 'zotero.sqlite')):
+            config['data_dir'] = data_dir
+            break
+        click.echo("No zotero.sqlite found in that directory!")
+    base_dir = find_base_attachment_dir()
+    if base_dir:
+        click.echo("Using linked attachment base directory {}".format(base_dir))
+    else:
+        base_dir = click.prompt(
+            "Linked attachment base directory (leave empty if unused)",
+            default='', show_default=False)
+        if base_dir:
+            config['base_attachment_dir'] = base_dir
+    if click.confirm("Configure a Web API key to add and edit notes?",
+                     default=True):
+        if click.confirm("Do you already have an API key for zotero-cli?"):
+            config['api_key'] = click.prompt(
+                "Please enter the API key for zotero-cli")
+            config['library_id'] = click.prompt(
+                "Please enter your library ID")
+        else:
+            (config['api_key'],
+             config['library_id']) = ZoteroBackend.create_api_key()
+    config['sync_method'] = 'local'
 
 
 @cli.command()
@@ -214,6 +266,8 @@ def query(ctx, query, limit):
 @click.pass_context
 def read(ctx, item_id, with_note):
     """ Read an item attachment. """
+    if with_note:
+        ctx.obj.check_writable()
     try:
         item_id = pick_item(ctx.obj, item_id)
     except ValueError as e:
@@ -260,6 +314,7 @@ def read(ctx, item_id, with_note):
 @click.pass_context
 def add_note(ctx, item_id, note_format):
     """ Add a new note to an existing item. """
+    ctx.obj.check_writable()
     if note_format:
         ctx.obj.note_format = note_format
     try:
@@ -277,6 +332,7 @@ def add_note(ctx, item_id, note_format):
 @click.pass_context
 def edit_note(ctx, item_id, note_num):
     """ Edit a note. """
+    ctx.obj.check_writable()
     try:
         item_id = pick_item(ctx.obj, item_id)
     except ValueError as e:
@@ -287,6 +343,99 @@ def edit_note(ctx, item_id, note_num):
     if updated_text:
         note['data']['note']['text'] = updated_text
         ctx.obj.save_note(note)
+
+
+# Zotero's default annotation palette
+COLOR_NAMES = {
+    '#ffd400': 'yellow',
+    '#ff6666': 'red',
+    '#5fb236': 'green',
+    '#2ea8e5': 'blue',
+    '#a28ae5': 'purple',
+    '#e56eee': 'magenta',
+    '#f19837': 'orange',
+    '#aaaaaa': 'gray',
+}
+
+
+@cli.command()
+@click.argument("item-id", required=True)
+@click.option("--format", "-f", "fmt", default="text",
+              type=click.Choice(["text", "markdown", "json"]),
+              help="Output format.")
+@click.option("--color", "-c", multiple=True,
+              help="Only show annotations with this color (name or hex). "
+                   "Can be given multiple times.")
+@click.option("--output", '-o', type=click.File(mode='w'), default='-')
+@click.pass_context
+def annotations(ctx, item_id, fmt, color, output):
+    """ List the PDF annotations of an item. """
+    try:
+        item_id = pick_item(ctx.obj, item_id)
+    except ValueError as e:
+        ctx.fail(e.args[0])
+    anns = ctx.obj.annotations(item_id)
+    if color:
+        wanted = set(c.lower() for c in color)
+        anns = [a for a in anns
+                if (a.color or '').lower() in wanted
+                or COLOR_NAMES.get((a.color or '').lower()) in wanted]
+    if not anns:
+        ctx.fail("The item does not have any matching annotations.")
+    if fmt == "json":
+        output.write(json.dumps([a._asdict() for a in anns],
+                                ensure_ascii=False, indent=2) + "\n")
+        return
+    show_attachment = len(set(a.attachment for a in anns)) > 1
+    current_attachment = None
+    for ann in anns:
+        if show_attachment and ann.attachment != current_attachment:
+            current_attachment = ann.attachment
+            header = ("## {}".format(current_attachment) if fmt == "markdown"
+                      else click.style(current_attachment or '', bold=True))
+            output.write(header + "\n\n")
+        if fmt == "markdown":
+            output.write(format_annotation_markdown(ann))
+        else:
+            output.write(format_annotation_text(
+                ann, color=output.isatty() if hasattr(output, 'isatty')
+                else False))
+
+
+def format_annotation_text(ann, color=True):
+    style = click.style if color else (lambda s, **kw: s)
+    label = "p. {}".format(ann.page) if ann.page else "p. ?"
+    tag = ann.type
+    if ann.color:
+        tag += ", " + COLOR_NAMES.get(ann.color.lower(), ann.color)
+    out = style(label, fg='green') + " " + style("[{}]".format(tag),
+                                                 fg='yellow')
+    if ann.text:
+        out += " " + style(ann.text.strip(), fg='blue')
+    out += "\n"
+    if ann.comment:
+        for line in ann.comment.strip().splitlines():
+            out += "    " + style(u"\u2192 " + line, fg='cyan') + "\n"
+    return out + "\n"
+
+
+def format_annotation_markdown(ann):
+    page = " (p. {})".format(ann.page) if ann.page else ""
+    out = ""
+    if ann.text:
+        quoted = "\n".join("> " + line
+                           for line in ann.text.strip().splitlines())
+        out += quoted + page + "\n"
+    elif ann.type in ("image", "ink"):
+        out += "*[{} annotation]*{}\n".format(ann.type, page)
+    if ann.comment:
+        if out:
+            out += "\n"
+        out += ann.comment.strip()
+        if not ann.text:
+            out += page
+        out += "\n"
+    return out + "\n"
 
 
 @cli.command("export-note")
@@ -301,7 +450,7 @@ def export_note(ctx, item_id, note_num, output):
     except ValueError as e:
         ctx.fail(e.args[0])
     note = pick_note(ctx, ctx.obj, item_id, note_num)
-    output.write(note['data']['note']['text'].encode('utf8'))
+    output.write(note['data']['note']['text'])
 
 
 def pick_note(ctx, zot, item_id, note_num=None):
@@ -311,7 +460,7 @@ def pick_note(ctx, zot, item_id, note_num=None):
     if note_num is None:
         if len(notes) > 1:
             note = select(
-                [(n, re.sub("[^\w]", " ",
+                [(n, re.sub(r"[^\w]", " ",
                             n['data']['note']['text'].split('\n')[0]))
                  for n in notes])
         else:
